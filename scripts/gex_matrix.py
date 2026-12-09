@@ -162,6 +162,17 @@ def get_quote(code: str) -> tuple[float, float | None]:
     return last, chg
 
 
+
+def us_session_date(now=None):
+    """美股「当前交易日」：美东日期，16:00 收盘后顺延一天。
+
+    本机日期不行（北京过午夜美东仍在盘中，会跳过当天到期）；只换时区也不行
+    （美东收盘后到午夜、北京约 05:00–13:00，会选到已到期合约）。
+    半日市 13:00 收盘，13:00–16:00 仍算当天（一年几天，已知缺口）。
+    """
+    t = (now or datetime.now(ZoneInfo("America/New_York"))).astimezone(ZoneInfo("America/New_York"))
+    return t.date() + timedelta(days=1) if t.hour >= 16 else t.date()
+
 def future_expiries(code: str, *, n: int | None, days: int | None) -> list[str]:
     """未来到期日:--expiries 取最近 n 个;--days 取窗口内全部(至少给 1 个)。"""
     s = _serve()
@@ -169,8 +180,7 @@ def future_expiries(code: str, *, n: int | None, days: int | None) -> list[str]:
         d = s.option_expiries(code)
     else:
         d = lb_json(["option", "chain", f"{code}.US"])
-    # 美东日期：北京时间过午夜后本机已是次日，美股仍在当天盘中
-    et_today = datetime.now(ZoneInfo("America/New_York")).date()
+    et_today = us_session_date()   # 美东交易日，收盘后顺延
     today = et_today.isoformat()
     exps = sorted({r["expiry_date"] for r in d if r.get("expiry_date")})
     future = [e for e in exps if e >= today]
