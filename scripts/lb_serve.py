@@ -42,6 +42,22 @@ def find_longbridge() -> str:
     return shutil.which("longbridge") or str(p)
 
 
+
+def session_date(market: str = "US", now=None):
+    """该市场「当前交易日」：交易所时区的日期，收盘(16:00)后顺延到下一天。
+
+    不能用本机日期：北京时间过了午夜美东仍在盘中，会跳过当天到期。
+    也不能只换时区：美东收盘后到午夜(北京约 05:00–13:00)日期没变，会选到已到期合约。
+    周末顺延后自然落到下一个有到期日的交易日。半日市(13:00 收盘)13:00–16:00 仍算当天。
+    """
+    from datetime import datetime, time as dtime, timedelta
+    from zoneinfo import ZoneInfo
+    tz = {"US": "America/New_York", "HK": "Asia/Hong_Kong"}.get(market)
+    t = now.astimezone(ZoneInfo(tz)) if (now is not None and tz) else (
+        datetime.now(ZoneInfo(tz)) if tz else datetime.now())
+    d = t.date()
+    return d + timedelta(days=1) if t.time() >= dtime(16, 0) else d
+
 class ServeError(RuntimeError):
     """serve 返回 JSON-RPC error，或进程本身出问题。"""
 
@@ -202,10 +218,7 @@ class LBServe:
     def nearest_expiry(self, code: str, market: str = "US") -> str:
         # 「今天」按交易所时区：北京时间过了午夜、美东还在盘中时，
         # 用本机日期会跳过当天到期合约，把 1DTE 当 0DTE。
-        from datetime import datetime
-        from zoneinfo import ZoneInfo
-        tz = {"US": "America/New_York", "HK": "Asia/Hong_Kong"}.get(market)
-        today = (datetime.now(ZoneInfo(tz)) if tz else datetime.now()).date().isoformat()
+        today = session_date(market).isoformat()   # 交易所时区、收盘后顺延，见 session_date
         exps = sorted(r["expiry_date"] for r in self.option_expiries(code, market))
         future = [e for e in exps if e >= today]
         if not future:
