@@ -9,8 +9,12 @@ or further out.
 
 | Marker | Meaning |
 |---|---|
-| **FLOOR** (amber) | Strongest positive-gamma wall in the matrix — hedging flows suppress movement here (resistance) |
-| **★ KING** (violet) | Strongest negative-gamma wall — where dealer hedging turns pro-cyclical (flip zone) |
+| **★ KING** (violet outline) | Cell with the largest \|GEX\| in the matrix, either sign. Positive = pin / magnet; negative = acceleration level |
+| **FLOOR** (amber, strike column) | Strongest positive wall *below* spot, by cross-expiry total — support |
+| **CEILING** (amber, strike column) | Strongest positive wall *above* spot, by cross-expiry total — resistance |
+| **ACCEL** (magenta, strike column) | Strongest negative wall by cross-expiry total — flip / acceleration level, where dealer hedging turns pro-cyclical |
+
+Only positive walls are treated as support or resistance; negative walls never are.
 | **◀ white row** | Current spot |
 | `·` | That expiry has no such strike listed |
 | `$0.0K` | Strike is listed but carries no published open interest |
@@ -48,7 +52,7 @@ What *does* move intraday is gamma, because gamma is a function of moneyness. A 
 | | T0 | T1 (+15 min) |
 |---|---|---|
 | spot | 225.83 | 227.27 (+0.6%) |
-| FLOOR @ 230 | $249.8M | **$289.3M (+15.8%)** |
+| positive wall @ 230 | $249.8M | **$289.3M (+15.8%)** |
 
 Spot moved 0.6%; the wall's strength moved 15.8%. So: **wall positions are set by OI and
 hold still through the session, while wall strengths re-price continuously.** Pull once a
