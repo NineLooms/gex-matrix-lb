@@ -123,11 +123,30 @@ def lb_json(args: list[str]) -> list:
     return d
 
 
+def _serve_failed(e: Exception) -> None:
+    """serve 中途出问题(进程死亡/RPC 错误)→ 永久禁用它,本轮后续走 CLI。
+
+    serve 是纯加速手段,不该成为单点故障:CLI 路径功能等价,只是慢一些。
+    """
+    global _SERVE
+    print(f"  (serve 失效,本轮改走 CLI:{str(e)[:80]})", flush=True)
+    try:
+        if _SERVE is not None:
+            _SERVE.close()
+    except Exception:
+        pass
+    _SERVE = None
+
+
 def get_quote(code: str) -> tuple[float, float | None]:
     s = _serve()
+    d = None
     if s is not None:
-        d = s.quote([f"{code}.US"])
-    else:
+        try:
+            d = s.quote([f"{code}.US"])
+        except Exception as e:
+            _serve_failed(e)
+    if d is None:
         d = lb_json(["quote", f"{code}.US"])
     if not d:
         raise RuntimeError(f"{code}: quote failed(auth? 行情权限?)")
@@ -187,24 +206,43 @@ def fetch_greeks(sym_tuples: list[tuple]) -> dict:
     syms = [t[2] for t in sym_tuples]
     s = _serve()
     if s is not None:
-        n_batches = (len(syms) + SERVE_BATCH - 1) // SERVE_BATCH
-        for i in range(0, len(syms), SERVE_BATCH):
-            chunk = syms[i:i + SERVE_BATCH]
-            for r in s.calc_indexes(chunk, ["gamma", "oi", "strike", "exp"]):
-                if r.get("gamma") is not None:
-                    result[r["symbol"]] = r
-            print(f"  greeks batch {i // SERVE_BATCH + 1}/{n_batches} "
-                  f"({len(result)} contracts)", flush=True)
-    else:
+        try:
+            n_batches = (len(syms) + SERVE_BATCH - 1) // SERVE_BATCH
+            for i in range(0, len(syms), SERVE_BATCH):
+                chunk = syms[i:i + SERVE_BATCH]
+                for r in s.calc_indexes(chunk, ["gamma", "oi", "strike", "exp"]):
+                    if r.get("gamma") is not None:
+                        result[r["symbol"]] = r
+                print(f"  greeks batch {i // SERVE_BATCH + 1}/{n_batches} "
+                      f"({len(result)} contracts)", flush=True)
+        except Exception as e:
+            _serve_failed(e)
+            result.clear()          # 丢掉半份结果,用 CLI 从头取一遍
+            s = None
+    if s is None:
         n_batches = (len(syms) + CALC_BATCH - 1) // CALC_BATCH
         for i in range(0, len(syms), CALC_BATCH):
             chunk = syms[i:i + CALC_BATCH]
-            rows = lb_json(["calc-index", *chunk, "--fields", "gamma,oi,strike,exp"])
-            if not rows:
+            # 上游有三种失败模式,实测都遇到过,且都不该让整轮崩掉:
+            #   a) 静默返回空数组(限流)   b) 非零退出码(HTTP 500 / 传输层错误)
+            #   c) serve 进程中途死亡(见 get_serve 的调用方)
+            # 统一处理:整批失败 → 拆成单个重试;单个再失败 → 记为缺失,
+            # 由函数末尾的完整性闸门决定能不能出图。
+            rows = None
+            try:
+                rows = lb_json(["calc-index", *chunk,
+                                "--fields", "gamma,oi,strike,exp"])
+            except Exception as e:
+                print(f"  批量失败,降级逐个重试:{str(e)[:80]}", flush=True)
+            if not rows:                      # 空数组或上面抛了异常
                 for one in chunk:
-                    r = lb_json(["calc-index", one, "--fields", "gamma,oi,strike,exp"])
-                    if r:
-                        result[r[0]["symbol"]] = r[0]
+                    try:
+                        r = lb_json(["calc-index", one,
+                                     "--fields", "gamma,oi,strike,exp"])
+                        if r:
+                            result[r[0]["symbol"]] = r[0]
+                    except Exception:
+                        pass                  # 单个失败就跳过,末尾闸门统一判定
                     time.sleep(0.25)
             else:
                 for r in rows:
@@ -344,7 +382,12 @@ PAGE = """<!DOCTYPE html>
   tr.spot td.k::after {{ content: " ◀"; }}
   .star {{ font-weight: 900; }}
   .cell.king {{ outline: 2px solid #f0abfc; outline-offset: -2px; }}
-  .cell.floor {{ outline: 2px solid #b98900; outline-offset: -2px; }}
+  .rb {{ font-size: 9.5px; font-weight: 800; letter-spacing: .3px; margin-left: 6px;
+    padding: 1px 6px; border-radius: 9px; font-family: -apple-system, system-ui, sans-serif; }}
+  .rb-floor, .rb-ceiling {{ color: var(--gold); border: 1px solid var(--gold); }}
+  .rb-accel {{ color: #f0abfc; border: 1px solid #d946ef; }}
+  tr.spot td.k .rb-floor, tr.spot td.k .rb-ceiling {{ color: #7a5a00; border-color: #7a5a00; }}
+  tr.spot td.k .rb-accel {{ color: #86198f; border-color: #86198f; }}
   .story {{ margin-top: 14px; max-width: 900px; font-size: 12.5px; line-height: 1.55;
     color: #cfe3de; }}
   .story .h {{ color: var(--gold); font-weight: 800; }}
@@ -354,21 +397,53 @@ PAGE = """<!DOCTYPE html>
 <body>
   <h1>{ticker} <span class="g">GEX</span> · spot <span class="px">{spot:.2f}{chg}</span>
       <span style="color:var(--dim);font-size:12px">· {nexp} 个到期日 · GEX per $1 move (call+ / put−)</span></h1>
-  <div class="sub">{generated} · 颜色按全局 |max| 归一(近月自然更亮) · ★KING = 全局最强负墙 · FLOOR = 全局最强正墙 · OI 为 T+1</div>
+  <div class="sub">{generated} · 颜色按全局 |max| 归一(近月自然更亮) · ★KING = 全矩阵 |GEX| 最大单格(正负皆可) · FLOOR / CEILING = 现价下方 / 上方跨到期合计最强正墙 · ACCEL = 跨到期合计最强负墙(翻转/加速位) · OI 为 T+1</div>
   <div class="wrap">{table}</div>
   {story}
 </body></html>
 """
 
 
+def find_nodes(mat: pd.DataFrame, spot: float) -> dict:
+    """统一节点口径（与 heatseeker-lb、Heatseeker 原版 / Nightwatch 一致）。
+
+    KING    = 全矩阵 |GEX| 最大的单格 (strike, exp)，正负皆可。
+              正 = 钉住/磁吸位；负 = 加速位
+    FLOOR   = 现价下方「跨到期合计」最强正墙 → 支撑
+    CEILING = 现价上方「跨到期合计」最强正墙 → 阻力
+    ACCEL   = 「跨到期合计」最强负墙 → 翻转/加速位
+    后三个按行合计判定（同 Nightwatch 的 Level GEX，也是报文价位轴用的数）。
+    负墙一律不叫支撑或阻力。返回值里 KING 为 (strike, exp, v)，其余为 (strike, v)。
+    """
+    stack = mat.stack()
+    out = {"KING": None, "FLOOR": None, "CEILING": None, "ACCEL": None}
+    if stack.empty:
+        return out
+    kp = stack.abs().idxmax()
+    out["KING"] = (float(kp[0]), kp[1], float(stack[kp]))
+    row = mat.sum(axis=1, skipna=True)
+    below = row[(row.index < spot) & (row > 0)]
+    above = row[(row.index > spot) & (row > 0)]
+    negs = row[row < 0]
+    if not below.empty:
+        out["FLOOR"] = (float(below.idxmax()), float(below.max()))
+    if not above.empty:
+        out["CEILING"] = (float(above.idxmax()), float(above.max()))
+    if not negs.empty:
+        out["ACCEL"] = (float(negs.idxmin()), float(negs.min()))
+    return out
+
+
 def render(ticker: str, spot: float, chg: float | None,
            mat: pd.DataFrame) -> str:
     vmax = float(mat.abs().max().max())
-    # 全局 King / Floor(带到期维度)
-    king_v = float(mat.min().min())
-    floor_v = float(mat.max().max())
-    king_pos = mat.stack().idxmin() if king_v < 0 else None   # (strike, exp)
-    floor_pos = mat.stack().idxmax() if floor_v > 0 else None
+    nodes = find_nodes(mat, spot)
+    king = nodes["KING"]
+    king_pos = (king[0], king[1]) if king else None             # (strike, exp)
+    row_tag = {}                                                 # strike -> [badge…]
+    for nm in ("FLOOR", "CEILING", "ACCEL"):
+        if nodes[nm]:
+            row_tag.setdefault(nodes[nm][0], []).append(nm)
     strikes = list(mat.index)
     spot_k = min(strikes, key=lambda s: abs(s - spot))
 
@@ -380,7 +455,9 @@ def render(ticker: str, spot: float, chg: float | None,
     rows = []
     for k in strikes:
         cls = ' class="spot"' if k == spot_k else ""
-        cells = [f'<td class="k">{k:g}</td>']
+        badges = "".join(f'<span class="rb rb-{n.lower()}">{n}</span>'
+                         for n in row_tag.get(float(k), []))
+        cells = [f'<td class="k">{k:g}{badges}</td>']
         for e in mat.columns:
             v = mat.at[k, e]
             color = value_color(v, vmax)
@@ -390,26 +467,34 @@ def render(ticker: str, spot: float, chg: float | None,
             if king_pos is not None and (k, e) == king_pos:
                 cellcls += " king"
                 mark = '<span class="star">★</span>'
-            elif floor_pos is not None and (k, e) == floor_pos:
-                cellcls += " floor"
             cells.append(f'<td style="background:{color};color:{fg}">'
                          f'<div class="{cellcls}">{fmt_cell(v)}{mark}</div></td>')
         rows.append(f"<tr{cls}>{''.join(cells)}</tr>")
 
     table = f"<table><thead>{''.join(head)}</thead><tbody>{''.join(rows)}</tbody></table>"
 
-    # 摘要:全局 King/Floor + 每列合计
+    # 摘要:四个节点 + 每列合计
     col_sums = mat.sum()
     parts = ['<div class="story">']
-    if king_pos:
-        parts.append(f'<p><span class="h">★ KING</span> <b>{king_pos[0]:g}</b> @ {king_pos[1]}'
-                     f'　{fmt_cell(king_v)} —— 全矩阵最强负墙(放大波动/翻转位)。</p>')
-    if floor_pos:
-        parts.append(f'<p><span class="h">FLOOR</span> <b>{floor_pos[0]:g}</b> @ {floor_pos[1]}'
-                     f'　{fmt_cell(floor_v)} —— 全矩阵最强正墙(吸收/阻力)。</p>')
+    if king:
+        kdesc = ("正值 → 钉住/磁吸位" if king[2] >= 0
+                 else "负值 → 加速位,穿越后对冲流放大波动,不作支撑阻力")
+        parts.append(f'<p><span class="h">★ KING</span> <b>{king[0]:g}</b> @ {king[1]}'
+                     f'　{fmt_cell(king[2])} —— 全矩阵 |GEX| 最大的单格,{kdesc}。</p>')
+    fl, ce, ac = nodes["FLOOR"], nodes["CEILING"], nodes["ACCEL"]
+    parts.append(f'<p><span class="h">FLOOR</span> <b>{fl[0]:g}</b>　跨到期合计 {fmt_cell(fl[1])}'
+                 f' —— 现价下方最强正墙(支撑)。</p>' if fl else
+                 '<p><span class="h">FLOOR</span> 现价下方没有正墙(跨到期合计全为负)。</p>')
+    parts.append(f'<p><span class="h">CEILING</span> <b>{ce[0]:g}</b>　跨到期合计 {fmt_cell(ce[1])}'
+                 f' —— 现价上方最强正墙(阻力)。</p>' if ce else
+                 '<p><span class="h">CEILING</span> 现价上方没有正墙(跨到期合计全为负)。</p>')
+    if ac:
+        side = "上方" if ac[0] > spot else "下方"
+        parts.append(f'<p><span class="h">ACCEL</span> <b>{ac[0]:g}</b>　跨到期合计 {fmt_cell(ac[1])}'
+                     f' —— 最强负墙(现价{side}),翻转/加速位,不作支撑阻力。</p>')
     sums = " · ".join(f"{e} <b>{fmt_cell(v)}</b>" for e, v in col_sums.items())
     parts.append(f"<p>各到期日净 GEX:{sums}</p>")
-    parts.append('<p class="legend">绿 = 正 GEX(吸收/压制波动) · 红紫 = 负 GEX(放大波动) · '
+    parts.append('<p class="legend">绿 = 正 GEX(吸收波动,可作支撑/阻力) · 红紫 = 负 GEX(放大波动,翻转/加速位) · '
                  '白行 = 现价档 · "·" = 该到期日无此 strike · $0.0K = 有挂牌但无持仓</p>')
     parts.append("</div>")
 
@@ -483,14 +568,15 @@ def main() -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(html, encoding="utf-8")
 
-    king_v = float(mat.min().min())
-    floor_v = float(mat.max().max())
-    if king_v < 0:
-        kk, ke = mat.stack().idxmin()
-        print(f"  ★ KING  {kk:g} @ {ke}  {fmt_cell(king_v)}")
-    if floor_v > 0:
-        fk, fe = mat.stack().idxmax()
-        print(f"  FLOOR   {fk:g} @ {fe}  {fmt_cell(floor_v)}")
+    nodes = find_nodes(mat, spot)
+    if nodes["KING"]:
+        kk, ke, kv = nodes["KING"]
+        print(f"  ★ KING   {kk:g} @ {ke}  {fmt_cell(kv)}")
+    for nm in ("FLOOR", "CEILING", "ACCEL"):
+        if nodes[nm]:
+            print(f"  {nm:<8} {nodes[nm][0]:g}  跨到期合计 {fmt_cell(nodes[nm][1])}")
+        elif nm != "ACCEL":
+            print(f"  {nm:<8} 现价{'下' if nm == 'FLOOR' else '上'}方没有正墙")
     print(f"  ✓ {out}")
     return 0
 

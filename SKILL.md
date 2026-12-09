@@ -1,6 +1,6 @@
 ---
 name: gex-matrix-lb
-description: 任意美股标的 × 未来 N 个到期日的 NetGEX 矩阵热力图(strike 行 × 到期日列)。heatseeker-lb 的姊妹技能:那边是 SPY/QQQ 0DTE 单列阶梯,这边是个股多到期二维矩阵,标 ★KING(全局最强负墙/翻转位)与 FLOOR(全局最强正墙/阻力)。数据走 longbridge CLI(chain 拿 strike、calc-index 批量拿 gamma/OI)。触发词:GEX矩阵、GEX分布、多到期GEX、"我要 XXX 最近 N 个到期日的 GEX"、"XXX 未来 N 日 GEX"、gex matrix。
+description: 任意美股标的 × 未来 N 个到期日的 NetGEX 矩阵热力图(strike 行 × 到期日列)。heatseeker-lb 的姊妹技能:那边是 SPY/QQQ 0DTE 单列阶梯,这边是个股多到期二维矩阵,标 ★KING(全矩阵 |GEX| 最大单格,正负皆可)、FLOOR / CEILING(现价下方 / 上方跨到期合计最强正墙 = 支撑 / 阻力)、ACCEL(跨到期合计最强负墙 = 翻转/加速位)。数据走 longbridge CLI(chain 拿 strike、calc-index 批量拿 gamma/OI)。触发词:GEX矩阵、GEX分布、多到期GEX、"我要 XXX 最近 N 个到期日的 GEX"、"XXX 未来 N 日 GEX"、gex matrix。
 ---
 
 # GEX-Matrix-LB — 个股多到期 NetGEX 矩阵
@@ -41,6 +41,18 @@ python3 ~/.claude/skills/gex-matrix-lb/scripts/gex_matrix.py <TICKER> [--expirie
 
 跑完后在对话里给:
 
+### 节点口径(2026-12 统一,与 heatseeker-lb、Heatseeker 原版 / Nightwatch 一致)
+
+| 节点 | 定义 | 怎么称呼 |
+|---|---|---|
+| ★ **KING** | 全矩阵 \|GEX\| 最大的**单格**(strike × 到期),正负皆可 | 正 = 钉住/磁吸位;负 = 加速位 |
+| **FLOOR** | 现价**下方**、跨到期合计最强的**正**墙 | 支撑 |
+| **CEILING** | 现价**上方**、跨到期合计最强的**正**墙 | 阻力 |
+| **ACCEL** | 跨到期合计最强的**负**墙 | 翻转/加速位 |
+
+**硬规则:只有正墙能叫支撑或阻力,负墙一律叫翻转/加速位。** 旧口径「KING = 全局最强负墙、FLOOR = 全局最强正墙」已废弃。
+脚本 stdout 末尾直接打印这四个节点,照抄进报文。
+
 ### ① 一句定位
 标的 · spot · 数据时点(盘前/盘中/盘后)· greeks 覆盖率(缺口 >10% 要标出来)
 
@@ -50,26 +62,27 @@ python3 ~/.claude/skills/gex-matrix-lb/scripts/gex_matrix.py <TICKER> [--expirie
 - 只列现价上下各 ~8 档(全矩阵太长,读者要的是现价附近)
 - 数值取该 strike 的**跨列合计**(所有到期日之和)
 - `──────── {spot} 现价 ────────` 横线插在正确档位之间
-- 关键档位右侧加箭头注释:`FLOOR ★ 最强正墙(阻力)`、`★ KING …(翻转位)`、
-  `← 翻负分界`、`← 现价下方紧贴的正墙(支撑)`、`┐┴ 密集吸收带`
+- 关键档位右侧加箭头注释:`CEILING 上方最强正墙(阻力)`、`FLOOR 下方最强正墙(支撑)`、
+  `ACCEL 最强负墙(翻转/加速位)`、`★ KING …`(注明正负)、`← 翻负分界`、`┐┴ 密集吸收带`
+- 负墙**不写**成支撑/阻力/封顶/托底;某侧没有正墙就写「现价上/下方没有正墙」
 
 样例:
 
 ```
 385.0   +$1,910K
-380.0   +$4,565K   FLOOR ★ 最强正墙(阻力)
+380.0   +$4,565K   CEILING 上方最强正墙(阻力)  ★ KING +$2,210K @09-04(正 → 钉住/磁吸位)
 375.0   +$2,608K
 ──────── 371.54 现价 ────────
-370.0   +$3,363K   ← 现价下方紧贴的正墙(支撑)
+370.0   +$3,363K   FLOOR 下方最强正墙(支撑)
 360.0      -$46K   ← 翻负分界
-340.0     -$394K   ★ KING -$1,570K @09-04
+340.0     -$394K   ACCEL 最强负墙(翻转/加速位)
 ```
 
 ### ③ 列合计一行
 `08-28 +$17.4M · 08-31 +$5.8M · …`,并指出哪列是主力
 
 ### ④ 结构描述(2–3 句)
-现价被哪两道墙夹住、吸收带范围、上下对称性。**只描述结构。**
+现价被 FLOOR / CEILING 夹在什么区间、吸收带范围、上下对称性、KING 是正是负。**只描述结构。**
 
 ### ⑤ 口径声明
 OI 为 T+1 vintage(盘中不变);gamma/spot 为快照时点实时值;颜色全局归一。
