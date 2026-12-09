@@ -200,8 +200,12 @@ class LBServe:
                 for d in self.call("quote.option_chain_expiry_date_list", {"symbol": sym})]
 
     def nearest_expiry(self, code: str, market: str = "US") -> str:
-        from datetime import date
-        today = date.today().isoformat()
+        # 「今天」按交易所时区：北京时间过了午夜、美东还在盘中时，
+        # 用本机日期会跳过当天到期合约，把 1DTE 当 0DTE。
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        tz = {"US": "America/New_York", "HK": "Asia/Hong_Kong"}.get(market)
+        today = (datetime.now(ZoneInfo(tz)) if tz else datetime.now()).date().isoformat()
         exps = sorted(r["expiry_date"] for r in self.option_expiries(code, market))
         future = [e for e in exps if e >= today]
         if not future:

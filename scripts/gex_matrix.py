@@ -34,6 +34,7 @@ import sys
 import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 import pandas as pd
@@ -168,13 +169,15 @@ def future_expiries(code: str, *, n: int | None, days: int | None) -> list[str]:
         d = s.option_expiries(code)
     else:
         d = lb_json(["option", "chain", f"{code}.US"])
-    today = date.today().isoformat()
+    # 美东日期：北京时间过午夜后本机已是次日，美股仍在当天盘中
+    et_today = datetime.now(ZoneInfo("America/New_York")).date()
+    today = et_today.isoformat()
     exps = sorted({r["expiry_date"] for r in d if r.get("expiry_date")})
     future = [e for e in exps if e >= today]
     if not future:
         raise RuntimeError(f"{code}: 期权链里没有未来到期日(标的没有期权?)")
     if days is not None:
-        cutoff = (date.today() + timedelta(days=days)).isoformat()
+        cutoff = (et_today + timedelta(days=days)).isoformat()
         got = [e for e in future if e <= cutoff]
         return got or future[:1]
     return future[: (n or 5)]
