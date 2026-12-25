@@ -13,11 +13,11 @@ or further out.
 | **FLOOR** (amber, strike column) | Strongest positive wall *below* spot, by cross-expiry total — support |
 | **CEILING** (amber, strike column) | Strongest positive wall *above* spot, by cross-expiry total — resistance |
 | **ACCEL** (magenta, strike column) | Strongest negative wall by cross-expiry total — flip / acceleration level, where dealer hedging turns pro-cyclical |
-
-Only positive walls are treated as support or resistance; negative walls never are.
 | **◀ white row** | Current spot |
 | `·` | That expiry has no such strike listed |
 | `$0.0K` | Strike is listed but carries no published open interest |
+
+Only positive walls are treated as support or resistance; negative walls never are.
 
 Sample renders for NVDA and AVGO are committed under `output/` — open them in a browser.
 
@@ -89,6 +89,27 @@ strike grid, then batched `calc-index` calls for gamma and OI.
 3. Batched `calc-index --fields gamma,oi` for every contract
 4. `GEX = gamma × OI × spot × 100`, positive for calls and negative for puts, summed per strike
 5. Colour-normalise against the global `|max|`, then render
+
+### Formation
+
+Below the matrix, one line names the shape of the exposure within ±5% of spot, using each
+strike's cross-expiry total relative to the largest one in the matrix (≥25% = material,
+≥50% = strong). First match wins:
+
+| Formation | Rule |
+|---|---|
+| 减速带 speed bump | 3+ adjacent material positive strikes spanning spot |
+| 震荡结构 range-bound | Strongest strike on each side is strong (either sign), nothing material between |
+| 悬崖结构 cliff | Strong positive strike above, no material positive strike below |
+| 跳板结构 springboard | Strong positive strike below, no material positive strike above |
+| 减速带 speed bump (one side) | Same run, entirely above or below spot |
+| 无序结构 unstructured | None of the above |
+
+The rules come from [Nightwatch Contour](https://github.com/Nightwatch-GEX/nightwatch-contour)
+(Apache-2.0, © 2026 Nightwatch Labs, LLC), reimplemented here; its structural score is not
+used. The names describe a distribution, not a direction. If the fetched strikes don't cover
+the full ±5% band (typical for SPY/QQQ at the default width), the output says so and
+suggests a `--width`.
 
 Cell colour is normalised across the **whole matrix**, not per column. Near-dated columns
 therefore look brighter — that is the point, since near-dated gamma genuinely is larger.

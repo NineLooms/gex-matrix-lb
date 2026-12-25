@@ -32,7 +32,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from pathlib import Path
@@ -447,8 +447,118 @@ def find_nodes(mat: pd.DataFrame, spot: float) -> dict:
     return out
 
 
+# 形态判断的阈值，与 Nightwatch Contour 的公开规则一致
+FORM_BAND = 0.05        # 只看现价 ±5%（含边界）
+FORM_MATERIAL = 0.25    # 明显：强度 ≥ 25%
+FORM_STRONG = 0.50      # 强：强度 ≥ 50%
+FORM_MIN_RUN = 3        # 减速带至少 3 个相邻正档
+FORM_ZH = {"speed_bump": "减速带", "range_bound": "震荡结构", "cliff": "悬崖结构",
+           "springboard": "跳板结构", "unstructured": "无序结构",
+           "out_of_band": "无法判断"}
+
+
+def classify_formation(mat: pd.DataFrame, spot: float) -> dict:
+    """现价附近的 GEX 形态：减速带 / 震荡 / 悬崖 / 跳板 / 无序。
+
+    规则来自 Nightwatch Contour（Apache-2.0，docs/methodology.md），此处按规则重写：
+      强度 = |该 strike 跨到期合计| ÷ 全矩阵最大的 |合计|，只看现价 ±5%。
+      优先级：横跨现价的减速带 → 震荡 → 悬崖/跳板 → 单侧减速带 → 无序。
+    只描述敞口分布，不预测方向。它的 ±1 结构评分没有采用（原作者自述可能过拟合）。
+
+    返回 name、also（同时符合的其他形态）、levels（依据的档位，[(strike, 合计)]，升序）、
+    where（这些档位在现价上方 / 下方 / 横跨现价）。
+    """
+    row = mat.sum(axis=1, skipna=True).sort_index()
+    peak = float(row.abs().max()) if len(row) else 0.0
+    prof = [(float(k), float(v), abs(float(v)) / peak if peak else 0.0)
+            for k, v in row.items()]
+    band = [r for r in prof if spot * (1 - FORM_BAND) <= r[0] <= spot * (1 + FORM_BAND)]
+    if not band:
+        return {"name": "out_of_band", "also": [], "levels": []}
+    hits = []                                    # (优先级, 形态, 依据档位)
+
+    # 减速带：相邻的明显正档连成一串；相邻 = 间距不超过全表最常见的档距
+    gaps = Counter(round(b[0] - a[0], 4) for a, b in zip(prof, prof[1:]))
+    step = gaps.most_common(1)[0][0] if gaps else 0.0
+    runs, prev = [], None
+    for r in band:
+        if r[1] <= 0 or r[2] < FORM_MATERIAL:
+            prev = None
+            continue
+        if prev is None or r[0] - prev > step * (1 + 1e-9):
+            runs.append([])
+        runs[-1].append(r)
+        prev = r[0]
+    runs = [x for x in runs if len(x) >= FORM_MIN_RUN]
+    if runs:
+        def away(x):
+            return max(x[0][0] - spot, spot - x[-1][0], 0.0)
+        best = min(runs, key=lambda x: (away(x) > 0, -len(x), away(x)))
+        hits.append((4 if away(best) > 0 else 1, "speed_bump", best))
+
+    # 震荡：上下各自最强的一档都够强（正负皆可），中间没有明显的档
+    def top(rows):
+        return max(rows, key=lambda r: (r[2], -abs(r[0] - spot)), default=None)
+    lo = top([r for r in band if r[0] < spot])
+    hi = top([r for r in band if r[0] > spot])
+    if (lo and hi and min(lo[2], hi[2]) >= FORM_STRONG
+            and all(r[2] < FORM_MATERIAL for r in band if lo[0] < r[0] < hi[0])):
+        hits.append((2, "range_bound", [lo, hi]))
+
+    # 悬崖 / 跳板：只有一侧有强正档，另一侧连明显的正档都没有
+    up = top([r for r in band if r[0] > spot and r[1] > 0])
+    dn = top([r for r in band if r[0] < spot and r[1] > 0])
+    up_s, dn_s = (up[2] if up else 0.0), (dn[2] if dn else 0.0)
+    if up_s >= FORM_STRONG and dn_s < FORM_MATERIAL:
+        hits.append((3, "cliff", [up]))
+    elif dn_s >= FORM_STRONG and up_s < FORM_MATERIAL:
+        hits.append((3, "springboard", [dn]))
+
+    if not hits:
+        return {"name": "unstructured", "also": [], "levels": []}
+    main_hit = min(hits, key=lambda h: h[0])
+    lv = main_hit[2]
+    return {"name": main_hit[1],
+            "where": ("现价上方" if lv[0][0] > spot else
+                      "现价下方" if lv[-1][0] < spot else "横跨现价"),
+            "also": [h[1] for h in hits if h is not main_hit],
+            "levels": [(r[0], r[1]) for r in lv]}
+
+
+def formation_text(f: dict, need_width: int | None = None) -> str:
+    """形态的一句话说明，终端和 HTML 共用（纯文本）。"""
+    lv, name = f["levels"], f["name"]
+    if name == "speed_bump":
+        t = f"{f['where']} {lv[0][0]:g}–{lv[-1][0]:g} 连续 {len(lv)} 档明显正 GEX"
+    elif name == "range_bound":
+        def side(x):
+            return f"{x[0]:g}（{'正墙' if x[1] > 0 else '负墙，不作支撑阻力'}）"
+        t = f"下方 {side(lv[0])}、上方 {side(lv[1])}都很强，中间没有明显的档"
+    elif name == "cliff":
+        t = f"上方 {lv[0][0]:g} 有强正墙，下方没有明显正墙"
+    elif name == "springboard":
+        t = f"下方 {lv[0][0]:g} 有强正墙，上方没有明显正墙"
+    elif name == "unstructured":
+        t = "现价附近的正负墙不构成固定形态"
+    else:
+        t = "现价 ±5% 内没有 strike"
+    if f["also"]:
+        t += f"；同时符合{'、'.join(FORM_ZH[n] for n in f['also'])}"
+    if need_width:
+        t += f"（⚠️ 取数没覆盖满现价 ±5%，结果可能变，建议加 --width {need_width} 重跑）"
+    return t
+
+
+def width_to_cover(ks: list[float], spot: float) -> int:
+    """要覆盖现价 ±5% 内的全部挂牌 strike，--width 至少得多少。ks 升序。"""
+    i = ks.index(min(ks, key=lambda s: abs(s - spot)))
+    idx = [j for j, k in enumerate(ks)
+           if spot * (1 - FORM_BAND) <= k <= spot * (1 + FORM_BAND)]
+    return max(i - idx[0], idx[-1] - i) if idx else 0
+
+
 def render(ticker: str, spot: float, chg: float | None,
-           mat: pd.DataFrame) -> str:
+           mat: pd.DataFrame, need_width: int | None = None) -> str:
     vmax = float(mat.abs().max().max())
     nodes = find_nodes(mat, spot)
     king = nodes["KING"]
@@ -505,6 +615,9 @@ def render(ticker: str, spot: float, chg: float | None,
         side = "上方" if ac[0] > spot else "下方"
         parts.append(f'<p><span class="h">ACCEL</span> <b>{ac[0]:g}</b>　跨到期合计 {fmt_cell(ac[1])}'
                      f' —— 最强负墙(现价{side}),翻转/加速位,不作支撑阻力。</p>')
+    form = classify_formation(mat, spot)
+    parts.append(f'<p><span class="h">形态</span> <b>{FORM_ZH[form["name"]]}</b>　'
+                 f'{formation_text(form, need_width)}。只描述现价 ±5% 内的敞口分布，不代表方向。</p>')
     sums = " · ".join(f"{e} <b>{fmt_cell(v)}</b>" for e, v in col_sums.items())
     parts.append(f"<p>各到期日净 GEX:{sums}</p>")
     parts.append('<p class="legend">绿 = 正 GEX(吸收波动,可作支撑/阻力) · 红紫 = 负 GEX(放大波动,翻转/加速位) · '
@@ -548,6 +661,7 @@ def main() -> int:
 
     # 每个到期日:以现价为中心取 ±width 档(各到期日 strike 网格可能不同)
     all_tuples: list[tuple] = []
+    need = 0                     # 形态判断要看满现价 ±5%，记下所需的 --width
     for e in exps:
         ks = get_strikes(code, e)
         if not ks:
@@ -556,6 +670,7 @@ def main() -> int:
         center = min(ks, key=lambda s: abs(s - spot))
         i = ks.index(center)
         window = ks[max(0, i - args.width): i + args.width + 1]
+        need = max(need, width_to_cover(ks, spot))
         all_tuples += build_symbols(code, e, window)
         if _serve() is None:
             time.sleep(0.3)      # CLI 路径:chain 调用之间留口气,别撞静默限流
@@ -576,7 +691,8 @@ def main() -> int:
         print("  ❌ 无数据(限流或标的无期权)")
         return 1
 
-    html = render(code, spot, chg, mat)
+    need_width = need if need > args.width else None
+    html = render(code, spot, chg, mat, need_width)
     out = Path(args.out) if args.out else OUTPUT_DIR / f"gex_matrix_{code}.html"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(html, encoding="utf-8")
@@ -590,6 +706,8 @@ def main() -> int:
             print(f"  {nm:<8} {nodes[nm][0]:g}  跨到期合计 {fmt_cell(nodes[nm][1])}")
         elif nm != "ACCEL":
             print(f"  {nm:<8} 现价{'下' if nm == 'FLOOR' else '上'}方没有正墙")
+    form = classify_formation(mat, spot)
+    print(f"  形态     {FORM_ZH[form['name']]}  {formation_text(form, need_width)}")
     print(f"  ✓ {out}")
     return 0
 
