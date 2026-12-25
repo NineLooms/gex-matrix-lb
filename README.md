@@ -73,12 +73,14 @@ available and silently skipped otherwise. Set `LB_NO_SERVE=1` to force the plain
 
 ```bash
 python3 scripts/gex_matrix.py NVDA        # 5 expiries, ±20 strikes (default)
-python3 scripts/gex_matrix.py AVGO 3      # nearest 3 expiries only
+python3 scripts/gex_matrix.py AVGO --expiries 3   # nearest 3 expiries only
 ```
 
 Writes `output/gex_matrix_<TICKER>.html` — self-contained, no external assets.
 
-Roughly 25–40 seconds for a typical name: one `option chain` call per expiry to get the
+Roughly 25–40 seconds for a typical name on the plain CLI path (1–2 seconds with `serve`, plus
+up to a minute for every extra 500 contracts, because `serve` is capped at 500 option contracts
+per minute and the script waits for the next one): one `option chain` call per expiry to get the
 strike grid, then batched `calc-index` calls for gamma and OI.
 
 ## How it works
