@@ -33,7 +33,7 @@ python3 ~/.claude/skills/gex-matrix-lb/scripts/gex_matrix.py <TICKER> [--expirie
   open ~/.claude/skills/gex-matrix-lb/output/gex_matrix_<TICKER>.html
 ```
 
-- 运行时长 ≈ 合约数 ÷ 40 × 2.5s;默认档(5 到期 × ±20 档 × call/put ≈ 400 合约)约 40–60 秒
+- 运行时长:默认档(5 到期 × ±20 档 × call/put ≈ 400 合约)走 serve 约 1–2 秒;serve 每分钟限 500 个合约,超出会自动等到下一个整分钟再续取(每多 500 个最多加 1 分钟)。serve 不可用时走 CLI,≈ 合约数 ÷ 40 × 2.5s
 - stdout 会报 `greeks got/total`;**缺口 >10% 说明撞了静默限流,等 1 分钟重跑**,别把残缺数据当结果
 - 到期日很多的标的(周权)想看更远,用 `--days 45` 比 `--expiries 9` 更直观
 
@@ -114,7 +114,8 @@ HTML 照出并 `open`,报文只在对话里给,不写进 HTML。
 
 - **符号规则**:`{CODE}{YYMMDD}{C|P}{strike×1000}.US`,不补零(NVDA 213 → `NVDA260828C213000.US`)
 - **chain 不给 OI/greeks**,必须逐合约走 `calc-index --fields gamma,oi`(可批量,`CALC_BATCH=40`)
-- **限流是静默返空**(不报错、退出码 0):`CALC_GAP` 别删;空批自动降级逐个重试
+- **serve 配额 500 合约/分钟**,整分钟重置,超了报 `301607`;一批要么全过要么全拒,所以 `SERVE_BATCH` 取 100(500 的约数),撞上由 `with_limit_wait()` 等待续取(每秒请求数超限 `429002` 也在这里处理)
+- **CLI 限流是静默返空**(不报错、退出码 0):`CALC_GAP` 别删;空批自动降级逐个重试
 - 每个到期日的 strike 网格不同(周权细、月权粗):逐到期日各取现价 ±width 档,行 = 并集;
   "·" = 该到期日无此挂牌,"$0.0K" = 有挂牌但无持仓
 - 颜色按**全局** |max| 归一 → 近月亮、远月淡,这是特征(近月 gamma 天然大)

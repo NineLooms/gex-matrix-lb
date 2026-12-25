@@ -60,7 +60,14 @@ LB = _find_longbridge()
 # 开销付一次，之后走 JSON-RPC，且没有 CLI 那个「一次传太多 symbol 就静默
 # 返空」的限制，所以 serve 分支不需要 CALC_GAP 那种节流。
 # 起不来就自动回退到逐条 CLI 路径。强制走 CLI：LB_NO_SERVE=1
-SERVE_BATCH = 300
+#
+# serve 这条连接另有配额：每分钟最多 500 个期权合约，整分钟重置，超了报
+# 301607（2026-12 实测）。一批要么全过要么全拒，所以批量取 500 的约数才能用满配额。
+SERVE_BATCH = 100
+QUOTA_PER_MIN = 500
+QUOTA_CODE = "301607"
+RATE_CODE = "429002"     # 每秒请求数超限（同时跑几个标的时会遇到）
+LIMIT_MAX_WAIT = 130     # 同一次请求最多等这么久（秒），再不行就抛错
 _SERVE = None
 _SERVE_TRIED = False
 
@@ -173,11 +180,37 @@ def us_session_date(now=None):
     t = (now or datetime.now(ZoneInfo("America/New_York"))).astimezone(ZoneInfo("America/New_York"))
     return t.date() + timedelta(days=1) if t.hour >= 16 else t.date()
 
+def with_limit_wait(fetch):
+    """执行 fetch()，撞上 serve 的频率限制就等一等再试，已取到的数据不丢。
+
+    301607 = 每分钟合约数配额 → 等到下一个整分钟；429002 = 每秒请求数 → 等 1 秒。
+    其他错误原样抛出。
+    """
+    start, told = time.time(), False
+    while True:
+        try:
+            return fetch()
+        except Exception as e:
+            msg = str(e)
+            if (not any(c in msg for c in (QUOTA_CODE, RATE_CODE))
+                    or time.time() - start > LIMIT_MAX_WAIT):
+                raise
+        if RATE_CODE in msg:
+            time.sleep(1)
+        elif not told:
+            told = True
+            wait = 61 - time.time() % 60
+            print(f"  每分钟 {QUOTA_PER_MIN} 个合约的配额用完，等 {wait:.0f}s 继续", flush=True)
+            time.sleep(wait)
+        else:                      # 整分钟过了仍被拒：时钟有偏差，短间隔再试
+            time.sleep(3)
+
+
 def future_expiries(code: str, *, n: int | None, days: int | None) -> list[str]:
     """未来到期日:--expiries 取最近 n 个;--days 取窗口内全部(至少给 1 个)。"""
     s = _serve()
     if s is not None:
-        d = s.option_expiries(code)
+        d = with_limit_wait(lambda: s.option_expiries(code))
     else:
         d = lb_json(["option", "chain", f"{code}.US"])
     et_today = us_session_date()   # 美东交易日，收盘后顺延
@@ -196,7 +229,7 @@ def future_expiries(code: str, *, n: int | None, days: int | None) -> list[str]:
 def get_strikes(code: str, exp: str) -> list[float]:
     s = _serve()
     if s is not None:
-        d = s.option_strikes(code, exp)
+        d = with_limit_wait(lambda: s.option_strikes(code, exp))
     else:
         d = lb_json(["option", "chain", f"{code}.US", "--date", exp])
     return sorted({float(r["strike"]) for r in d if r.get("strike") is not None})
@@ -223,7 +256,8 @@ def fetch_greeks(sym_tuples: list[tuple]) -> dict:
             n_batches = (len(syms) + SERVE_BATCH - 1) // SERVE_BATCH
             for i in range(0, len(syms), SERVE_BATCH):
                 chunk = syms[i:i + SERVE_BATCH]
-                for r in s.calc_indexes(chunk, ["gamma", "oi", "strike", "exp"]):
+                for r in with_limit_wait(lambda: s.calc_indexes(
+                        chunk, ["gamma", "oi", "strike", "exp"])):
                     if r.get("gamma") is not None:
                         result[r["symbol"]] = r
                 print(f"  greeks batch {i // SERVE_BATCH + 1}/{n_batches} "
@@ -676,7 +710,10 @@ def main() -> int:
             time.sleep(0.3)      # CLI 路径:chain 调用之间留口气,别撞静默限流
     n_contracts = len(all_tuples)
     if _serve() is not None:
-        print(f"  合约 {n_contracts} 个 · serve 批量,约 1-2s")
+        waits = (n_contracts - 1) // QUOTA_PER_MIN
+        print(f"  合约 {n_contracts} 个 · serve 批量,"
+              + (f"超出每分钟 {QUOTA_PER_MIN} 个的配额,最多约 {waits} 分钟"
+                 if waits else "约 1-2s"))
     else:
         est = n_contracts / CALC_BATCH * (CALC_GAP + 1.5)
         print(f"  合约 {n_contracts} 个 · 预计 ~{est:.0f}s")
